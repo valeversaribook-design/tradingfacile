@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import Papa from "papaparse";
 import JSZip from "jszip";
+import useSignalSync from "./useSignalSync";
 import "./style.css";
 
 const TZ = "Europe/Rome";
@@ -284,9 +285,6 @@ function saveUsedMarketValues(usedSet) {
 
 
 
-const SIGNAL_RULES_STORAGE_KEY = "luca-trading-signal-rules:v1";
-function readSignalRules(){if(typeof window==="undefined")return[];try{const v=JSON.parse(localStorage.getItem(SIGNAL_RULES_STORAGE_KEY)||"[]");return Array.isArray(v)?v:[]}catch{return[]}}
-function saveSignalRules(v){if(typeof window!=="undefined")try{localStorage.setItem(SIGNAL_RULES_STORAGE_KEY,JSON.stringify(v))}catch{}}
 function parseSignalText(text){
  const s=String(text||""); const side=s.match(/\bXAUUSD\s+(BUY|SELL)\b/i); const en=s.match(/Entry\s*:\s*([0-9.,]+)\s*(?:-\s*([0-9.,]+))?/i);
  const sl=s.match(/\bSL\s*:\s*([0-9.,]+)/i); const tps=[...s.matchAll(/\bTP\d*\s*:\s*([0-9.,]+)/gi)];
@@ -1036,7 +1034,9 @@ export default function LucaTradingAuto() {
   const [signalText,setSignalText]=useState("");
   const [signalStart,setSignalStart]=useState("");
   const [signalEnd,setSignalEnd]=useState("");
-  const [signalRules,setSignalRules]=useState([]);
+  const signalSync = useSignalSync();
+  const { signalRules } = signalSync;
+  const [syncPassword, setSyncPassword] = useState("");
   const [closingSignalId,setClosingSignalId]=useState(null);
   const [closingSignalTime,setClosingSignalTime]=useState("");
   const [includePreviousDayTrade, setIncludePreviousDayTrade] = useState(false);
@@ -1056,7 +1056,6 @@ export default function LucaTradingAuto() {
     };
 
     refreshUsedCandles();
-    setSignalRules(readSignalRules());
 
     // Se la pagina resta aperta oltre la mezzanotte, passa automaticamente
     // al nuovo archivio giornaliero senza richiedere il refresh.
@@ -1226,17 +1225,18 @@ export default function LucaTradingAuto() {
   }
 
 
-  function addSignalRule(){
+  async function addSignalRule(){
     const p=parseSignalText(signalText); if(!p)return alert("Segnale non leggibile: servono XAUUSD BUY/SELL ed Entry.");
     if(!signalStart)return alert("Indica data e ora di inizio.");
     const start=new Date(signalStart), end=signalEnd?new Date(signalEnd):null;
     if(Number.isNaN(start.getTime())||(end&&Number.isNaN(end.getTime())))return alert("Data/ora non valida.");
     if(end&&end<=start)return alert("La fine deve essere successiva all'inizio.");
     const rule={id:`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,text:signalText.trim(),start:start.toISOString(),end:end?end.toISOString():null,...p};
-    const next=[...signalRules,rule].sort((a,b)=>new Date(a.start)-new Date(b.start)); setSignalRules(next);saveSignalRules(next);
-    setSignalText("");setSignalStart("");setSignalEnd("");
+    if(await signalSync.createSignal(rule)){
+      setSignalText("");setSignalStart("");setSignalEnd("");
+    }
   }
-  function closeSignalRule(id){
+  async function closeSignalRule(id){
     const rule=signalRules.find(r=>r.id===id);
     if(!rule)return;
     if(!closingSignalTime)return alert("Inserisci data e ora di chiusura.");
@@ -1244,13 +1244,18 @@ export default function LucaTradingAuto() {
     const start=new Date(rule.start);
     if(Number.isNaN(end.getTime()))return alert("Data e ora di chiusura non valide.");
     if(end<=start)return alert("La chiusura deve essere successiva all'inizio del segnale.");
-    const next=signalRules.map(r=>r.id===id?{...r,end:end.toISOString()}:r);
-    setSignalRules(next);
-    saveSignalRules(next);
-    setClosingSignalId(null);
-    setClosingSignalTime("");
+    if(await signalSync.closeSignal(rule,end.toISOString())){
+      setClosingSignalId(null);
+      setClosingSignalTime("");
+    }
   }
-  function removeSignalRule(id){const next=signalRules.filter(r=>r.id!==id);setSignalRules(next);saveSignalRules(next);}
+  async function removeSignalRule(id){
+    const rule=signalRules.find(r=>r.id===id);
+    if(!rule)return;
+    if(window.confirm("Eliminare questo segnale da tutti i dispositivi collegati?")){
+      await signalSync.deleteSignal(rule);
+    }
+  }
 
   function scenarios() {
     return [
@@ -1864,27 +1869,62 @@ export default function LucaTradingAuto() {
 
       <section className="panel">
           <h3>Range segnali operativi</h3>
-          <p className="hint">Indica inizio e, se conosciuta, fine. Senza fine il segnale resta valido. I range restano salvati anche dopo il refresh.</p>
-          <div className="grid">
-            <label style={{gridColumn:"span 2"}}>Testo segnale<textarea value={signalText} onChange={e=>setSignalText(e.target.value)} rows={8} style={{width:"100%",resize:"vertical"}} placeholder={"Apro una nuova operazione 🚀\nXAUUSD SELL\nEntry: 4155.11 - 4158.29\nSL: 4183.39\nTP1: 4154.57\nTP2: 4146.04\nTP3: 4116.72\nTP4: 4023.41"}/></label>
-            <label>Data e ora inizio<input type="datetime-local" value={signalStart} onChange={e=>setSignalStart(e.target.value)}/></label>
-            <label>Data e ora fine (facoltativa)<input type="datetime-local" value={signalEnd} onChange={e=>setSignalEnd(e.target.value)}/></label>
+          <p className="hint">Indica inizio e, se conosciuta, fine. Senza fine il segnale resta valido. Accedi con la stessa password su ogni dispositivo per usare l'archivio condiviso.</p>
+          <div style={{border:"1px solid #29415b",borderRadius:"10px",padding:"12px",marginBottom:"14px"}}>
+            <div role="status" aria-live="polite">
+              <b>{signalSync.busy ? "Operazione in corso…" : signalSync.phase==="ready" ? "Sincronizzazione attiva" : signalSync.phase==="checking" ? "Verifica connessione…" : signalSync.phase==="locked" ? "Accesso richiesto" : "Sincronizzazione da ripristinare"}</b>
+              {signalSync.lastSynced && <span> · Ultimo controllo: {signalSync.lastSynced.toLocaleTimeString("it-IT")}</span>}
+            </div>
+            {!signalSync.authenticated && (
+              <form onSubmit={async e=>{e.preventDefault();const password=syncPassword;setSyncPassword("");await signalSync.login(password);}} style={{display:"flex",gap:"10px",alignItems:"end",flexWrap:"wrap",marginTop:"10px"}}>
+                <label>Password sincronizzazione
+                  <input type="password" autoComplete="current-password" value={syncPassword} onChange={e=>setSyncPassword(e.target.value)} disabled={signalSync.busy} required/>
+                </label>
+                <button type="submit" className="primary" disabled={signalSync.busy||!syncPassword}>Accedi e sincronizza</button>
+              </form>
+            )}
+            <div className="actions">
+              <button type="button" disabled={signalSync.busy||signalSync.refreshing} onClick={()=>signalSync.refresh()}>{signalSync.refreshing ? "Sincronizzazione…" : "Sincronizza adesso"}</button>
+              {signalSync.authenticated && <button type="button" disabled={signalSync.busy} onClick={()=>signalSync.logout()}>Disconnetti</button>}
+            </div>
+            <p className="hint">Controllo automatico ogni 15 secondi con la pagina visibile e quando torni alla pagina. Salvataggio, chiusura ed eliminazione vengono confermati dal cloud.</p>
+            {signalSync.source==="local" && <p className="hint">Stai consultando la copia locale precedente. Accedi e usa Importa segnali locali nel cloud per condividerla.</p>}
+            {signalSync.source==="cache" && <p className="hint">Stai consultando l'ultima copia ricevuta dal cloud, in attesa di verifica.</p>}
+            {signalSync.source==="none" && signalSync.phase==="locked" && <p className="hint">Accedi per caricare i segnali condivisi. Le copie locali precedenti restano disponibili per l'importazione.</p>}
+            {!signalSync.canWrite && !signalSync.busy && <p className="hint">I segnali disponibili restano consultabili. Per modificarli, accedi e ripristina la sincronizzazione.</p>}
+            {signalSync.syncError && <p role="alert">{signalSync.syncError}</p>}
+            {signalSync.actionError && <p role="alert">{signalSync.actionError}</p>}
+            {signalSync.notice && <p role="status">{signalSync.notice}</p>}
+            {(signalSync.localSignals.length>0||signalSync.localWarning) && <div style={{borderTop:"1px solid #29415b",paddingTop:"10px",marginTop:"10px"}}>
+              <b>Segnali locali precedenti: {signalSync.localSignals.length}</b>
+              <p className="hint">Importali una volta da ciascun dispositivo che ne contiene. Quelli già presenti o eliminati non vengono ricreati; in caso di differenze viene conservata la versione cloud. La copia locale originale rimane salvata.</p>
+              {signalSync.localWarning && <p role="alert">{signalSync.localWarning}</p>}
+              <div className="actions">
+                <button type="button" disabled={!signalSync.canWrite||!signalSync.localSignals.length} onClick={()=>signalSync.importLocalSignals()}>Importa segnali locali nel cloud</button>
+                <button type="button" disabled={signalSync.busy} onClick={signalSync.exportLocalBackup}>Esporta backup locale</button>
+              </div>
+            </div>}
           </div>
-          <div className="actions"><button type="button" className="primary" onClick={addSignalRule}>Salva range</button></div>
+          <div className="grid">
+            <label style={{gridColumn:"span 2"}}>Testo segnale<textarea disabled={signalSync.busy} value={signalText} onChange={e=>setSignalText(e.target.value)} rows={8} style={{width:"100%",resize:"vertical"}} placeholder={"Apro una nuova operazione 🚀\nXAUUSD SELL\nEntry: 4155.11 - 4158.29\nSL: 4183.39\nTP1: 4154.57\nTP2: 4146.04\nTP3: 4116.72\nTP4: 4023.41"}/></label>
+            <label>Data e ora inizio<input type="datetime-local" disabled={signalSync.busy} value={signalStart} onChange={e=>setSignalStart(e.target.value)}/></label>
+            <label>Data e ora fine (facoltativa)<input type="datetime-local" disabled={signalSync.busy} value={signalEnd} onChange={e=>setSignalEnd(e.target.value)}/></label>
+          </div>
+          <div className="actions"><button type="button" className="primary" disabled={!signalSync.canWrite} onClick={addSignalRule}>Salva range</button></div>
           {signalRules.map(r=><div key={r.id} style={{border:"1px solid #29415b",borderRadius:"10px",padding:"12px",marginTop:"10px"}}>
             <b>{r.side.toUpperCase()} · Entry {price(r.entryMin)} - {price(r.entryMax)}</b>
             <div className="hint">{itDate(new Date(r.start),false)} → {r.end?itDate(new Date(r.end),false):"IN CORSO"}</div>
             <div className="actions">
-              {!r.end&&<button type="button" onClick={()=>{setClosingSignalId(closingSignalId===r.id?null:r.id);setClosingSignalTime("");}}>Chiudi</button>}
-              <button type="button" onClick={()=>removeSignalRule(r.id)}>Elimina</button>
+              {!r.end&&<button type="button" disabled={!signalSync.canWrite} onClick={()=>{setClosingSignalId(closingSignalId===r.id?null:r.id);setClosingSignalTime("");}}>Chiudi</button>}
+              <button type="button" disabled={!signalSync.canWrite} onClick={()=>removeSignalRule(r.id)}>Elimina</button>
             </div>
             {!r.end&&closingSignalId===r.id&&(
               <div style={{marginTop:"10px",display:"flex",gap:"10px",alignItems:"end",flexWrap:"wrap"}}>
                 <label>Data e ora di chiusura
-                  <input type="datetime-local" value={closingSignalTime} onChange={e=>setClosingSignalTime(e.target.value)}/>
+                  <input type="datetime-local" disabled={signalSync.busy} value={closingSignalTime} onChange={e=>setClosingSignalTime(e.target.value)}/>
                 </label>
-                <button type="button" onClick={()=>closeSignalRule(r.id)}>Conferma chiusura</button>
-                <button type="button" onClick={()=>{setClosingSignalId(null);setClosingSignalTime("");}}>Annulla</button>
+                <button type="button" disabled={!signalSync.canWrite} onClick={()=>closeSignalRule(r.id)}>Conferma chiusura</button>
+                <button type="button" disabled={signalSync.busy} onClick={()=>{setClosingSignalId(null);setClosingSignalTime("");}}>Annulla</button>
               </div>
             )}
           </div>)}
